@@ -1,5 +1,6 @@
 // ===========================================
-// INDEX.JS (BACKEND) - COMPLETE WITH ALL ADMIN ENDPOINTS
+// INDEX.JS (BACKEND) - OMNIFY SOLUTIONS
+// COMPLETE WITH ALL ENDPOINTS
 // ===========================================
 
 const express = require('express');
@@ -73,14 +74,13 @@ const formatResponse = (success, data, message = '') => ({
 // ===========================================
 // DEFAULT BULK BUY SETTINGS
 // ===========================================
-const defaultBulkBuySettings = {
-  regularPrice: 0.30,
-  packages: {
-    package10: { price: 2.50, perNumber: 0.25, save: 0.50, discount: "-17%" },
-    package30: { price: 6.75, perNumber: 0.225, save: 2.25, discount: "-25%" },
-    package50: { price: 10.00, perNumber: 0.20, save: 5.00, discount: "-33%" },
-    package100: { price: 18.00, perNumber: 0.18, save: 12.00, discount: "-40%" }
-  }
+const defaultSettings = {
+  creationPrice: 50,
+  verificationPrice: 75,
+  bot15Price: 500,
+  bot30Price: 800,
+  botDownloadLink: '#',
+  updatedAt: new Date().toISOString()
 };
 
 // ===========================================
@@ -129,6 +129,7 @@ app.post('/api/auth/signup', async (req, res) => {
         credits: 0,
         purchasedNumbers: [],
         purchasedNumbersData: [],
+        botKeys: [],
         role: 'user',
         createdAt: new Date().toISOString(),
         lastLogin: new Date().toISOString(),
@@ -151,7 +152,7 @@ app.post('/api/auth/signup', async (req, res) => {
   }
 });
 
-// LOGIN - POST (WITH FIREBASE REST API)
+// LOGIN - POST
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -218,7 +219,7 @@ app.post('/api/auth/login', async (req, res) => {
       
       console.log(`✅ Login successful for: ${email}`);
       
-      return res.json(formatResponse(true, { 
+      return res.json(formatResponse(true, {
         uid: userDoc.id,
         email: userData.email,
         fullName: userData.fullName || '',
@@ -269,6 +270,7 @@ app.get('/api/user/:uid', async (req, res) => {
         credits: userData.credits || 0,
         purchasedNumbers: (userData.purchasedNumbers || []).slice(-5),
         purchasedNumbersCount: (userData.purchasedNumbers || []).length,
+        botKeys: userData.botKeys || [],
         role: userData.role || 'user'
       }));
     } catch (firebaseError) {
@@ -305,7 +307,7 @@ app.get('/api/user/:uid/numbers', async (req, res) => {
       
       const enhancedNumbers = numbersData.map(num => ({
         ...num,
-        apiUrl: num.apiUrl || `https://sms.usa.com/api/${num.phoneNumber?.replace(/\D/g, '')}`
+        apiUrl: num.apiUrl || `https://api.sms.com/${num.phoneNumber?.replace(/\D/g, '')}`
       }));
       
       return res.json(formatResponse(true, enhancedNumbers));
@@ -345,11 +347,9 @@ app.post('/api/user/numbers/delete', async (req, res) => {
       
       const userData = userDoc.data();
       
-      // Remove from purchasedNumbers array
       const updatedPurchasedNumbers = (userData.purchasedNumbers || [])
         .filter(num => !numbers.includes(num));
       
-      // Remove from purchasedNumbersData array
       let updatedPurchasedNumbersData = userData.purchasedNumbersData || [];
       updatedPurchasedNumbersData = updatedPurchasedNumbersData
         .filter(item => !numbers.includes(item.phoneNumber));
@@ -371,6 +371,71 @@ app.post('/api/user/numbers/delete', async (req, res) => {
   }
 });
 
+// BUY BOT KEY - POST
+app.post('/api/user/buy-bot-key', async (req, res) => {
+  try {
+    const { userId, days, price } = req.body;
+    
+    if (!userId || !days || !price) {
+      return res.status(400).json(formatResponse(false, null, 'Missing required fields'));
+    }
+    
+    console.log(`Buy bot key: ${days} days for user: ${userId}`);
+    
+    if (!db || !admin) {
+      return res.status(503).json(formatResponse(false, null, 'Database connection error'));
+    }
+    
+    try {
+      const userRef = db.collection('users').doc(userId);
+      const userDoc = await userRef.get();
+      
+      if (!userDoc.exists) {
+        return res.status(404).json(formatResponse(false, null, 'User not found'));
+      }
+      
+      const userData = userDoc.data();
+      
+      if ((userData.credits || 0) < price) {
+        return res.status(400).json(formatResponse(false, null, 'Insufficient credits'));
+      }
+      
+      // Generate bot key
+      const key = 'BOT-' + Date.now() + '-' + Math.random().toString(36).substr(2, 8).toUpperCase();
+      const expiresAt = new Date();
+      expiresAt.setDate(expiresAt.getDate() + days);
+      
+      const botKeyData = {
+        key: key,
+        days: days,
+        price: price,
+        purchasedAt: new Date().toISOString(),
+        expiresAt: expiresAt.toISOString(),
+        isActive: true
+      };
+      
+      await userRef.update({
+        credits: admin.firestore.FieldValue.increment(-price),
+        botKeys: admin.firestore.FieldValue.arrayUnion(botKeyData)
+      });
+      
+      return res.json(formatResponse(true, {
+        newBalance: (userData.credits || 0) - price,
+        key: key,
+        expiresAt: expiresAt.toISOString()
+      }, 'Bot key purchased successfully'));
+      
+    } catch (firebaseError) {
+      console.error('Firebase update error:', firebaseError);
+      return res.status(500).json(formatResponse(false, null, 'Database error: ' + firebaseError.message));
+    }
+    
+  } catch (error) {
+    console.error('Buy bot key error:', error);
+    return res.status(500).json(formatResponse(false, null, error.message));
+  }
+});
+
 // ===========================================
 // 3. NUMBERS ENDPOINTS
 // ===========================================
@@ -379,17 +444,27 @@ app.post('/api/user/numbers/delete', async (req, res) => {
 app.get('/api/numbers/available', async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 50;
+    const category = req.query.category || null;
+    const country = req.query.country || null;
     
-    console.log(`Get available numbers, limit: ${limit}`);
+    console.log(`Get available numbers, limit: ${limit}, category: ${category}, country: ${country}`);
     
     if (!db) {
       return res.status(503).json(formatResponse(false, null, 'Database connection error'));
     }
     
     try {
-      const numbersRef = db.collection('numbers');
-      const snapshot = await numbersRef
-        .where('status', '==', 'available')
+      let query = db.collection('numbers').where('status', '==', 'available');
+      
+      if (category) {
+        query = query.where('category', '==', category);
+      }
+      
+      if (country) {
+        query = query.where('country', '==', country);
+      }
+      
+      const snapshot = await query
         .orderBy('addedAt', 'desc')
         .limit(limit)
         .get();
@@ -401,10 +476,6 @@ app.get('/api/numbers/available', async (req, res) => {
           ...doc.data()
         });
       });
-      
-      if (numbers.length === 0) {
-        return res.status(404).json(formatResponse(false, null, 'No available numbers found'));
-      }
       
       return res.json(formatResponse(true, numbers));
     } catch (firebaseError) {
@@ -418,7 +489,7 @@ app.get('/api/numbers/available', async (req, res) => {
   }
 });
 
-// BUY NUMBER - POST
+// BUY NUMBER - POST (Single)
 app.post('/api/numbers/buy', async (req, res) => {
   try {
     const { userId, numberId, price } = req.body;
@@ -455,7 +526,7 @@ app.post('/api/numbers/buy', async (req, res) => {
       }
       
       const userData = userDoc.data();
-      const numberPrice = price || numberData.price || 0.30;
+      const numberPrice = price || numberData.price || 50;
       
       if ((userData.credits || 0) < numberPrice) {
         return res.status(400).json(formatResponse(false, null, 'Insufficient credits'));
@@ -465,13 +536,14 @@ app.post('/api/numbers/buy', async (req, res) => {
         phoneNumber: numberData.phoneNumber,
         apiUrl: numberData.apiUrl,
         type: numberData.type || 'SMS & Call',
+        category: numberData.category || 'creation',
+        country: numberData.country || 'USA',
         originalId: numberId,
         purchasedAt: new Date().toISOString(),
         purchaseType: 'single',
         price: numberPrice
       };
       
-      // Update number
       await numberRef.update({
         status: 'sold',
         soldTo: userId,
@@ -479,7 +551,6 @@ app.post('/api/numbers/buy', async (req, res) => {
         soldAt: new Date().toISOString()
       });
       
-      // Update user
       await userRef.update({
         credits: admin.firestore.FieldValue.increment(-numberPrice),
         purchasedNumbers: admin.firestore.FieldValue.arrayUnion(numberData.phoneNumber),
@@ -505,13 +576,13 @@ app.post('/api/numbers/buy', async (req, res) => {
 // BULK BUY - POST
 app.post('/api/numbers/bulk-buy', async (req, res) => {
   try {
-    const { userId, quantity, totalPrice, numbers } = req.body;
+    const { userId, quantity, totalPrice, numbers, category, country } = req.body;
     
     if (!userId || !quantity || !totalPrice || !numbers || !numbers.length) {
       return res.status(400).json(formatResponse(false, null, 'Missing required fields'));
     }
     
-    console.log(`Bulk buy: ${quantity} numbers for user: ${userId}`);
+    console.log(`Bulk buy: ${quantity} numbers for user: ${userId}, category: ${category}, country: ${country}`);
     
     if (!db || !admin) {
       return res.status(503).json(formatResponse(false, null, 'Database connection error'));
@@ -531,11 +602,12 @@ app.post('/api/numbers/bulk-buy', async (req, res) => {
         return res.status(400).json(formatResponse(false, null, 'Insufficient credits'));
       }
       
-      // Prepare data
       const purchasedNumbersData = numbers.map(num => ({
         phoneNumber: num.phoneNumber,
         apiUrl: num.apiUrl,
         type: num.type || 'SMS & Call',
+        category: category || num.category || 'creation',
+        country: country || num.country || 'USA',
         originalId: num.id,
         purchasedAt: new Date().toISOString(),
         purchaseType: 'bulk',
@@ -544,10 +616,8 @@ app.post('/api/numbers/bulk-buy', async (req, res) => {
       
       const phoneNumbersList = numbers.map(num => num.phoneNumber);
       
-      // Use batch for atomic operation
       const batch = db.batch();
       
-      // Update each number
       numbers.forEach(num => {
         const numberRef = db.collection('numbers').doc(num.id);
         batch.update(numberRef, {
@@ -558,7 +628,6 @@ app.post('/api/numbers/bulk-buy', async (req, res) => {
         });
       });
       
-      // Update user
       batch.update(userRef, {
         credits: admin.firestore.FieldValue.increment(-totalPrice),
         purchasedNumbers: admin.firestore.FieldValue.arrayUnion(...phoneNumbersList),
@@ -585,10 +654,10 @@ app.post('/api/numbers/bulk-buy', async (req, res) => {
 });
 
 // ===========================================
-// 4. PUBLIC BULK BUY SETTINGS ENDPOINT (NO AUTH REQUIRED)
+// 4. PUBLIC BULK BUY SETTINGS ENDPOINT
 // ===========================================
 
-// GET BULK BUY SETTINGS - PUBLIC (NO ADMIN CHECK)
+// GET BULK BUY SETTINGS - PUBLIC
 app.get('/api/settings/bulk-buy', async (req, res) => {
   try {
     console.log('Get bulk buy settings (public endpoint)');
@@ -601,13 +670,16 @@ app.get('/api/settings/bulk-buy', async (req, res) => {
       const settingsDoc = await db.collection('settings').doc('bulkBuy').get();
       
       if (!settingsDoc.exists) {
-        // Return default settings if not found
         console.log('No settings found, returning defaults');
-        return res.json(formatResponse(true, defaultBulkBuySettings));
+        return res.json(formatResponse(true, defaultSettings));
       }
       
+      const settingsData = settingsDoc.data();
+      // Merge with defaults to ensure all fields exist
+      const mergedSettings = { ...defaultSettings, ...settingsData };
+      
       console.log('Settings found, returning from database');
-      return res.json(formatResponse(true, settingsDoc.data()));
+      return res.json(formatResponse(true, mergedSettings));
     } catch (firebaseError) {
       console.error('Firebase read error:', firebaseError);
       return res.status(500).json(formatResponse(false, null, 'Database error: ' + firebaseError.message));
@@ -620,7 +692,7 @@ app.get('/api/settings/bulk-buy', async (req, res) => {
 });
 
 // ===========================================
-// 5. ADMIN ENDPOINTS (PROTECTED) - COMPLETE SET
+// 5. ADMIN ENDPOINTS
 // ===========================================
 
 // ADMIN STATS - GET
@@ -639,7 +711,6 @@ app.get('/api/admin/stats', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -673,7 +744,7 @@ app.get('/api/admin/stats', async (req, res) => {
   }
 });
 
-// GET ALL USERS - GET (with limit 50)
+// GET ALL USERS - GET
 app.get('/api/admin/users', async (req, res) => {
   try {
     const { adminId, limit = 50 } = req.query;
@@ -689,7 +760,6 @@ app.get('/api/admin/users', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -710,10 +780,6 @@ app.get('/api/admin/users', async (req, res) => {
           role: data.role || 'user'
         });
       });
-      
-      if (users.length === 0) {
-        return res.status(404).json(formatResponse(false, null, 'No users found'));
-      }
       
       return res.json(formatResponse(true, users));
     } catch (firebaseError) {
@@ -743,13 +809,11 @@ app.get('/api/admin/users/search', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
       }
       
-      // Exact match search - limit 1 for single read
       const snapshot = await db.collection('users')
         .where('email', '==', email.toLowerCase())
         .limit(1)
@@ -785,10 +849,10 @@ app.get('/api/admin/users/search', async (req, res) => {
   }
 });
 
-// GET ALL NUMBERS (ADMIN) - GET (FIXED)
+// GET ALL NUMBERS (ADMIN) - GET
 app.get('/api/admin/numbers', async (req, res) => {
   try {
-    const { adminId, filter = 'all', limit = 50 } = req.query;
+    const { adminId, filter = 'all', limit = 100 } = req.query;
     
     if (!adminId) {
       return res.status(400).json(formatResponse(false, null, 'adminId required'));
@@ -801,7 +865,6 @@ app.get('/api/admin/numbers', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -837,10 +900,53 @@ app.get('/api/admin/numbers', async (req, res) => {
   }
 });
 
+// GET SINGLE NUMBER (ADMIN) - GET
+app.get('/api/admin/number/:numberId', async (req, res) => {
+  try {
+    const { numberId } = req.params;
+    const { adminId } = req.query;
+    
+    if (!adminId) {
+      return res.status(400).json(formatResponse(false, null, 'adminId required'));
+    }
+    
+    console.log(`Get number: ${numberId} for admin: ${adminId}`);
+    
+    if (!db) {
+      return res.status(503).json(formatResponse(false, null, 'Database connection error'));
+    }
+    
+    try {
+      const adminDoc = await db.collection('users').doc(adminId).get();
+      if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
+        return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
+      }
+      
+      const numberDoc = await db.collection('numbers').doc(numberId).get();
+      
+      if (!numberDoc.exists) {
+        return res.status(404).json(formatResponse(false, null, 'Number not found'));
+      }
+      
+      return res.json(formatResponse(true, {
+        id: numberDoc.id,
+        ...numberDoc.data()
+      }));
+    } catch (firebaseError) {
+      console.error('Firebase read error:', firebaseError);
+      return res.status(500).json(formatResponse(false, null, 'Database error: ' + firebaseError.message));
+    }
+    
+  } catch (error) {
+    console.error('Get number error:', error);
+    return res.status(500).json(formatResponse(false, null, error.message));
+  }
+});
+
 // UPLOAD NUMBERS - POST
 app.post('/api/admin/numbers/upload', async (req, res) => {
   try {
-    const { adminId, numbers, price, type } = req.body;
+    const { adminId, numbers, price, category, country } = req.body;
     
     if (!adminId || !numbers || !numbers.length) {
       return res.status(400).json(formatResponse(false, null, 'Invalid request'));
@@ -853,7 +959,6 @@ app.post('/api/admin/numbers/upload', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -890,9 +995,10 @@ app.post('/api/admin/numbers/upload', async (req, res) => {
           batch.set(numberRef, {
             phoneNumber,
             originalNumber: phoneNumber,
-            apiUrl: apiUrl || `https://sms.example.com/api/${phoneNumber.replace(/\D/g, '')}`,
-            price: price || 0.30,
-            type: type || 'SMS & Call',
+            apiUrl: apiUrl || `https://api.sms.com/${phoneNumber.replace(/\D/g, '')}`,
+            price: price || 50,
+            category: category || 'creation',
+            country: country || 'USA',
             status: 'available',
             addedAt: new Date().toISOString(),
             addedBy: adminId
@@ -937,7 +1043,6 @@ app.post('/api/admin/numbers/delete', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -980,7 +1085,6 @@ app.post('/api/admin/numbers/delete-sold', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -1027,7 +1131,6 @@ app.post('/api/admin/users/update', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -1067,23 +1170,19 @@ app.post('/api/admin/users/delete', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
       }
       
-      // First get user data to check if exists
       const userDoc = await db.collection('users').doc(userId).get();
       
       if (!userDoc.exists) {
         return res.status(404).json(formatResponse(false, null, 'User not found'));
       }
       
-      // Delete from Firestore
       await db.collection('users').doc(userId).delete();
       
-      // Try to delete from Firebase Auth (if available)
       if (auth) {
         try {
           await auth.deleteUser(userId);
@@ -1123,7 +1222,6 @@ app.post('/api/admin/numbers/update', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -1147,7 +1245,53 @@ app.post('/api/admin/numbers/update', async (req, res) => {
   }
 });
 
-// SAVE BULK BUY SETTINGS (ADMIN ONLY) - POST
+// UPDATE NUMBER STATUS (ADMIN) - POST
+app.post('/api/admin/numbers/update-status', async (req, res) => {
+  try {
+    const { adminId, numberIds, status } = req.body;
+    
+    if (!adminId || !numberIds || !numberIds.length || !status) {
+      return res.status(400).json(formatResponse(false, null, 'Invalid request'));
+    }
+    
+    console.log(`Update status to ${status} for ${numberIds.length} numbers by admin: ${adminId}`);
+    
+    if (!db) {
+      return res.status(503).json(formatResponse(false, null, 'Database connection error'));
+    }
+    
+    try {
+      const adminDoc = await db.collection('users').doc(adminId).get();
+      if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
+        return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
+      }
+      
+      const batch = db.batch();
+      
+      numberIds.forEach(id => {
+        const numberRef = db.collection('numbers').doc(id);
+        batch.update(numberRef, {
+          status: status,
+          updatedAt: new Date().toISOString(),
+          updatedBy: adminId
+        });
+      });
+      
+      await batch.commit();
+      
+      return res.json(formatResponse(true, { updated: numberIds.length }, `Updated ${numberIds.length} numbers to ${status}`));
+    } catch (firebaseError) {
+      console.error('Firebase batch error:', firebaseError);
+      return res.status(500).json(formatResponse(false, null, 'Database error: ' + firebaseError.message));
+    }
+    
+  } catch (error) {
+    console.error('Update number status error:', error);
+    return res.status(500).json(formatResponse(false, null, error.message));
+  }
+});
+
+// SAVE BULK BUY SETTINGS (ADMIN) - POST
 app.post('/api/admin/settings/bulk-buy', async (req, res) => {
   try {
     const { adminId, settings } = req.body;
@@ -1163,7 +1307,6 @@ app.post('/api/admin/settings/bulk-buy', async (req, res) => {
     }
     
     try {
-      // Check if admin exists and is admin
       const adminDoc = await db.collection('users').doc(adminId).get();
       if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
         return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
@@ -1187,11 +1330,55 @@ app.post('/api/admin/settings/bulk-buy', async (req, res) => {
   }
 });
 
+// GET BULK BUY SETTINGS (ADMIN) - GET
+app.get('/api/admin/settings/bulk-buy', async (req, res) => {
+  try {
+    const { adminId } = req.query;
+    
+    if (!adminId) {
+      return res.status(400).json(formatResponse(false, null, 'adminId required'));
+    }
+    
+    console.log(`Get bulk buy settings for admin: ${adminId}`);
+    
+    if (!db) {
+      return res.status(503).json(formatResponse(false, null, 'Database connection error'));
+    }
+    
+    try {
+      const adminDoc = await db.collection('users').doc(adminId).get();
+      if (!adminDoc.exists || adminDoc.data().role !== 'admin') {
+        return res.status(403).json(formatResponse(false, null, 'Unauthorized: Admin access required'));
+      }
+      
+      const settingsDoc = await db.collection('settings').doc('bulkBuy').get();
+      
+      if (!settingsDoc.exists) {
+        console.log('No settings found, returning defaults');
+        return res.json(formatResponse(true, defaultSettings));
+      }
+      
+      const settingsData = settingsDoc.data();
+      const mergedSettings = { ...defaultSettings, ...settingsData };
+      
+      console.log('Settings found, returning from database');
+      return res.json(formatResponse(true, mergedSettings));
+    } catch (firebaseError) {
+      console.error('Firebase read error:', firebaseError);
+      return res.status(500).json(formatResponse(false, null, 'Database error: ' + firebaseError.message));
+    }
+    
+  } catch (error) {
+    console.error('Get bulk buy settings error:', error);
+    return res.status(500).json(formatResponse(false, null, error.message));
+  }
+});
+
 // ===========================================
 // HEALTH CHECK
 // ===========================================
 app.get('/api/health', (req, res) => {
-  res.json(formatResponse(true, { 
+  res.json(formatResponse(true, {
     status: 'ok',
     firebase: !!firebaseApp,
     firestore: !!db,
@@ -1205,29 +1392,41 @@ app.get('/api/health', (req, res) => {
 // ROOT ENDPOINT
 // ===========================================
 app.get('/', (req, res) => {
-  res.json(formatResponse(true, { 
-    message: 'USANumbers API is running - Complete Admin Endpoints',
-    version: '1.0.0',
+  res.json(formatResponse(true, {
+    message: 'Omnify Solutions API is running',
+    version: '2.0.0',
     mode: 'firebase-rest-api',
     endpoints: [
       '/api/health',
       '/api/auth/login',
       '/api/auth/signup',
       '/api/user/:uid',
+      '/api/user/:uid/numbers',
+      '/api/user/numbers/delete',
+      '/api/user/buy-bot-key',
       '/api/numbers/available',
+      '/api/numbers/buy',
+      '/api/numbers/bulk-buy',
       '/api/settings/bulk-buy (public)',
       '/api/admin/stats',
       '/api/admin/users',
-      '/api/admin/numbers (with filter)',
+      '/api/admin/users/search',
+      '/api/admin/users/update',
+      '/api/admin/users/delete',
+      '/api/admin/numbers',
+      '/api/admin/numbers/upload',
       '/api/admin/numbers/delete',
       '/api/admin/numbers/delete-sold',
-      '/api/admin/numbers/update'
+      '/api/admin/numbers/update',
+      '/api/admin/numbers/update-status',
+      '/api/admin/number/:numberId',
+      '/api/admin/settings/bulk-buy (GET & POST)'
     ]
   }));
 });
 
 // ===========================================
-// 404 HANDLER FOR UNDEFINED ROUTES
+// 404 HANDLER
 // ===========================================
 app.all('/api/*', (req, res) => {
   res.status(404).json(formatResponse(false, null, `Cannot ${req.method} ${req.path}`));
